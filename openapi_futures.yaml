@@ -95,6 +95,10 @@ info:
     - `GET /uapi/v1/trade/fills` — Get fills
     - `GET /uapi/v1/trade/fillsByOrderId` — Get fills by order ID
     - `GET /uapi/v1/trade/fundingFee` — Get funding fee records
+    - `GET /uapi/v1/trade/trigger` — Get single trigger order
+    - `GET /uapi/v1/trade/clientTrigger` — Get trigger order by client trigger ID
+    - `POST /uapi/v1/trade/triggerByIds` — Batch get trigger orders by IDs
+    - `GET /uapi/v1/trade/allTriggers` — Get trigger orders
     - `GET /api/v1/assets/transfer` — Get single transfer record
     - `GET /api/v1/assets/transfers` — Get transfer records
 
@@ -103,6 +107,9 @@ info:
     - `DELETE /uapi/v1/trade/order` — Cancel order
     - `POST /uapi/v1/trade/massOrder` — Batch place orders
     - `DELETE /uapi/v1/trade/allOrders` — Cancel all orders
+    - `POST /uapi/v1/trade/trigger` — Place trigger order
+    - `POST /uapi/v1/trade/modifyTrigger` — Modify trigger order
+    - `DELETE /uapi/v1/trade/trigger` — Cancel trigger order
     - `POST /uapi/v1/trade/isolateMargin` — Transfer isolated margin
     - `POST /uapi/v1/account/leverage` — Update leverage
     - `POST /uapi/v1/account/positionMode` — Update position mode
@@ -1397,6 +1404,425 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
 
+  /uapi/v1/trade/trigger:
+    post:
+      tags: [Trade]
+      summary: Place trigger order
+      description: |
+        Create a futures trigger order — either standalone or bound to an existing position for take-profit / stop-loss (TP/SL). Weight: 1. Requires `Enable trading` permission.
+
+        **Request constraints:**
+        - Request body must be non-empty JSON and must not exceed 4096 bytes.
+        - Price, size, and amount fields must be positive decimal strings (1–20 characters, leading digit `0`–`9`, no scientific notation `e`/`E`; JSON numbers are rejected).
+        - Up to 200 active (`WAITING` / `SUBMITTED`) trigger orders per account.
+        - If `clientTriggerId` is supplied, it is globally unique and permanently non-reusable (UUID recommended); retrying with the same `clientTriggerId` returns `TRADE_DUPLICATE_HANDLE` without creating a duplicate.
+        - Business errors also return HTTP 200 with `result: false`, `code`, and `message`. Common codes: `TRADE_INVALID_PRICE` (would trigger immediately), `TRADE_OPEN_ORDER_OVER_LIMIT` (active trigger order limit reached), `TRADE_DUPLICATE_HANDLE` (duplicate `clientTriggerId` or concurrent duplicate), `TRADE_OPERATION_DENIED` (e.g. position not found or duplicate TP/SL trigger direction on the same position), `TRADE_PRICE_FILTER_DENIED`, `TRADE_SIZE_FILTER_DENIED`, `TRADE_AMOUNT_FILTER_DENIED`.
+      operationId: placeTriggerOrder
+      security:
+        - apiKey: []
+      parameters:
+        - $ref: '#/components/parameters/Timestamp'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [symbol, triggerType, triggerPriceType, triggerPrice, side, type]
+              properties:
+                symbol:
+                  type: string
+                  description: Futures symbol (case-sensitive)
+                  example: BTC_USDT_PERP
+                triggerType:
+                  type: string
+                  description: "Trigger direction. `GREATER_EQUAL`: trigger when price >= `triggerPrice`; `LESS_EQUAL`: trigger when price <= `triggerPrice`."
+                  enum: [GREATER_EQUAL, LESS_EQUAL]
+                triggerPriceType:
+                  type: string
+                  description: "Trigger reference price type. `LASTPRICE`: last traded price; `MARKPRICE`: mark price."
+                  enum: [LASTPRICE, MARKPRICE]
+                triggerPrice:
+                  type: string
+                  description: "Trigger price (positive decimal string, 1–20 characters, no scientific notation)."
+                  example: "90000"
+                triggerPositionId:
+                  type: string
+                  description: "Bound position ID for position TP/SL. When set, `positionSide` and `side` must be a reducing direction (`LONG` + `SELL` or `SHORT` + `BUY`)."
+                  example: pos-10001
+                clientPositionPairId:
+                  type: string
+                  description: "Optional client-defined position pair group ID (pass-through metadata; distinguishes multiple TP/SL pairs on the same position)."
+                clientTriggerId:
+                  type: string
+                  description: "Optional client-defined trigger order ID for idempotency and lookup via `GET /uapi/v1/trade/clientTrigger`. Max 64 UTF-8 bytes; globally unique and permanently non-reusable (UUID recommended)."
+                  maxLength: 64
+                  example: stop-loss-001
+                side:
+                  type: string
+                  description: Order side placed when triggered
+                  enum: [BUY, SELL]
+                positionSide:
+                  type: string
+                  description: "Position side (must match account position mode). Required (`LONG` or `SHORT`) when `triggerPositionId` is set: `LONG` requires `side=SELL`, `SHORT` requires `side=BUY`."
+                  enum: [BOTH, LONG, SHORT]
+                type:
+                  type: string
+                  description: "Order type placed when triggered. `POST`: post-only maker; `MARKET_QTY`: market order by base quantity; `MARKET_AMT`: market order by quote amount; `CLOSE`: close entire position (only valid when `triggerPositionId` is set)."
+                  enum: [LIMIT, IOC, FOK, POST, MARKET_QTY, MARKET_AMT, CLOSE]
+                size:
+                  type: string
+                  description: "Order quantity in base currency (positive decimal string, 1–20 characters). Required when `type` is `LIMIT`, `IOC`, `FOK`, `POST`, or `MARKET_QTY`; ignored for `MARKET_AMT` and `CLOSE`."
+                  example: "0.1"
+                price:
+                  type: string
+                  description: "Order limit price (positive decimal string, 1–20 characters). Required when `type` is `LIMIT`, `IOC`, `FOK`, or `POST`; ignored for `MARKET_QTY`, `MARKET_AMT`, and `CLOSE`."
+                  example: "89800"
+                amount:
+                  type: string
+                  description: "Order amount in quote currency (positive decimal string, 1–20 characters). Required when `type` is `MARKET_AMT`; ignored for all other types."
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/BaseResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          triggerId:
+                            type: string
+                            description: Platform-generated unique trigger order ID
+                            example: "184920384719283712"
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    get:
+      tags: [Trade]
+      summary: Get single trigger order
+      description: "Query a single futures trigger order by `symbol` and `triggerId`. Weight: 1. Requires `Enable reading` permission."
+      operationId: getTriggerOrder
+      security:
+        - apiKey: []
+      parameters:
+        - $ref: '#/components/parameters/Timestamp'
+        - name: symbol
+          in: query
+          required: true
+          description: Futures symbol (case-sensitive)
+          schema:
+            type: string
+            example: BTC_USDT_PERP
+        - name: triggerId
+          in: query
+          required: true
+          description: Trigger order ID
+          schema:
+            type: string
+            example: "184920384719283712"
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/BaseResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/TriggerOrder'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    delete:
+      tags: [Trade]
+      summary: Cancel trigger order
+      description: "Cancel an active (untriggered) futures trigger order. `symbol` and `triggerId` must be passed in the JSON request body (query parameters are ignored). Weight: 1. Requires `Enable trading` permission."
+      operationId: cancelTriggerOrder
+      security:
+        - apiKey: []
+      parameters:
+        - $ref: '#/components/parameters/Timestamp'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [symbol, triggerId]
+              properties:
+                symbol:
+                  type: string
+                  description: Futures symbol (case-sensitive)
+                  example: BTC_USDT_PERP
+                triggerId:
+                  type: string
+                  description: Trigger order ID to cancel
+                  example: "184920384719283712"
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/BaseResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        description: Empty object
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /uapi/v1/trade/modifyTrigger:
+    post:
+      tags: [Trade]
+      summary: Modify trigger order
+      description: |
+        Modify trigger conditions or order parameters of an active (untriggered) futures trigger order. Weight: 1. Requires `Enable trading` permission.
+
+        - Only non-empty fields are modified; omit a field or pass an empty string to leave it unchanged.
+        - Providing `type` enforces required-field validation for `price`, `size`, and `amount` matching that order type.
+        - Cannot modify trigger orders that are already executing (`TRADE_TRIGGER_IS_RUNNING`) or in a terminal state (`TRADE_OPERATION_DENIED`).
+      operationId: modifyTriggerOrder
+      security:
+        - apiKey: []
+      parameters:
+        - $ref: '#/components/parameters/Timestamp'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [symbol, triggerId]
+              properties:
+                symbol:
+                  type: string
+                  description: Futures symbol (case-sensitive)
+                  example: BTC_USDT_PERP
+                triggerId:
+                  type: string
+                  description: Trigger order ID to modify
+                  example: "184920384719283712"
+                triggerPrice:
+                  type: string
+                  description: "New trigger price (positive decimal string, 1–20 characters). Omit or pass empty string to keep unchanged."
+                  example: "91000"
+                triggerPriceType:
+                  type: string
+                  description: "New trigger reference price type. Omit or pass empty string to keep unchanged."
+                  enum: [LASTPRICE, MARKPRICE]
+                type:
+                  type: string
+                  description: "New order type. Omit or pass empty string to keep unchanged. When provided, triggers required validation for `price`, `size`, or `amount` (`CLOSE` is only valid for position-bound trigger orders)."
+                  enum: [LIMIT, IOC, FOK, POST, MARKET_QTY, MARKET_AMT, CLOSE]
+                size:
+                  type: string
+                  description: "New order quantity in base currency (positive decimal string, 1–20 characters). Required when `type` is `LIMIT`, `IOC`, `FOK`, `POST`, or `MARKET_QTY`; ignored for `MARKET_AMT` and `CLOSE`."
+                  example: "0.2"
+                price:
+                  type: string
+                  description: "New order limit price (positive decimal string, 1–20 characters). Required when `type` is `LIMIT`, `IOC`, `FOK`, or `POST`; ignored for `MARKET_QTY`, `MARKET_AMT`, and `CLOSE`."
+                  example: "90800"
+                amount:
+                  type: string
+                  description: "New order amount in quote currency (positive decimal string, 1–20 characters). Required when `type` is `MARKET_AMT`; ignored for all other types."
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/BaseResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        description: Empty object
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /uapi/v1/trade/clientTrigger:
+    get:
+      tags: [Trade]
+      summary: Get trigger order by client trigger ID
+      description: "Query a single futures trigger order by `symbol` and `clientTriggerId`. Weight: 1. Requires `Enable reading` permission."
+      operationId: getTriggerOrderByClientId
+      security:
+        - apiKey: []
+      parameters:
+        - $ref: '#/components/parameters/Timestamp'
+        - name: symbol
+          in: query
+          required: true
+          description: Futures symbol (case-sensitive)
+          schema:
+            type: string
+            example: BTC_USDT_PERP
+        - name: clientTriggerId
+          in: query
+          required: true
+          description: Client-defined trigger order ID passed at placement
+          schema:
+            type: string
+            example: stop-loss-001
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/BaseResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/TriggerOrder'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /uapi/v1/trade/triggerByIds:
+    post:
+      tags: [Trade]
+      summary: Batch get trigger orders by IDs
+      description: "Batch query futures trigger orders by a list of `triggerIds` (1–200 IDs per request). IDs that do not exist or do not belong to the current account are omitted without error. Results are sorted by `createdTime` descending. Weight: 1. Requires `Enable reading` permission."
+      operationId: getTriggerOrdersByIds
+      security:
+        - apiKey: []
+      parameters:
+        - $ref: '#/components/parameters/Timestamp'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [triggerIds]
+              properties:
+                triggerIds:
+                  type: array
+                  description: "List of trigger order IDs to query (1–200 non-empty strings)."
+                  minItems: 1
+                  maxItems: 200
+                  items:
+                    type: string
+                  example: ["184920384719283712", "184920384719283713"]
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/BaseResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          triggers:
+                            type: array
+                            description: Matching trigger orders sorted by `createdTime` descending
+                            items:
+                              $ref: '#/components/schemas/TriggerOrder'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /uapi/v1/trade/allTriggers:
+    get:
+      tags: [Trade]
+      summary: Get trigger orders
+      description: "Query futures trigger orders with filters and cursor-based pagination, sorted by `createdTime` descending. Weight: 1. Requires `Enable reading` permission."
+      operationId: getAllTriggerOrders
+      security:
+        - apiKey: []
+      parameters:
+        - $ref: '#/components/parameters/Timestamp'
+        - name: symbol
+          in: query
+          description: Futures symbol (case-sensitive). Omit to query all futures symbols.
+          schema:
+            type: string
+            example: BTC_USDT_PERP
+        - name: state
+          in: query
+          description: Filter by trigger order state (single value only, case-sensitive).
+          schema:
+            type: string
+            enum: [WAITING, SUBMITTED, CANCELED, REJECTED, TRIGGERED]
+        - name: triggerPositionId
+          in: query
+          description: "Filter by bound position ID. Defaults to `POSITION` scope when `triggerFunction` is omitted."
+          schema:
+            type: string
+        - name: triggerFunction
+          in: query
+          description: "Filter by trigger order category (case-sensitive exact match): `NORMAL` (standalone), `POSITION` (position TP/SL), or `NORMAL,POSITION`."
+          schema:
+            type: string
+            enum: [NORMAL, POSITION, "NORMAL,POSITION"]
+        - name: triggerType
+          in: query
+          description: "Filter by trigger direction: `GREATER_EQUAL`, `LESS_EQUAL`, or comma-separated `GREATER_EQUAL,LESS_EQUAL` (case-sensitive, no spaces)."
+          schema:
+            type: string
+        - name: limit
+          in: query
+          description: "Maximum number of trigger orders to return per page. Default 500, range 1–1000."
+          schema:
+            type: integer
+            default: 500
+            minimum: 1
+            maximum: 1000
+        - name: pageCursor
+          in: query
+          description: "Pagination cursor from the previous response's `nextPageCursor`. Omit for the first page."
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/BaseResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          nextPageCursor:
+                            type: string
+                            description: "Cursor for the next page. Stop paginating when `triggers` is empty or `nextPageCursor` is empty."
+                          triggers:
+                            type: array
+                            description: Trigger orders sorted by `createdTime` descending
+                            items:
+                              $ref: '#/components/schemas/TriggerOrder'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
   /api/v1/market/trades:
     get:
       tags: [Market]
@@ -2423,6 +2849,79 @@ components:
           format: int64
           description: Creation time in milliseconds
         updateTime:
+          type: integer
+          format: int64
+          description: Last update time in milliseconds
+
+    TriggerOrder:
+      type: object
+      properties:
+        triggerId:
+          type: string
+          description: Platform-generated unique trigger order ID
+          example: "184920384719283712"
+        symbol:
+          type: string
+          description: Futures symbol
+          example: BTC_USDT_PERP
+        clientTriggerId:
+          type: string
+          description: Client-defined trigger order ID (omitted when empty)
+        triggerType:
+          type: string
+          description: Trigger direction
+          enum: [GREATER_EQUAL, LESS_EQUAL]
+        triggerPriceType:
+          type: string
+          description: Trigger reference price type
+          enum: [LASTPRICE, MARKPRICE]
+        triggerPrice:
+          type: string
+          description: Trigger price
+        triggerPositionId:
+          type: string
+          description: Bound position ID (omitted when not bound to a position)
+        triggerFunction:
+          type: string
+          description: "Trigger order category. `NORMAL`: standalone trigger order; `POSITION`: position TP/SL trigger order."
+          enum: [NORMAL, POSITION]
+        clientPositionPairId:
+          type: string
+          description: Client-defined position pair group ID (omitted when empty)
+        orderId:
+          type: integer
+          format: int64
+          description: Futures order ID created after the trigger order fired (omitted before triggered)
+        side:
+          type: string
+          description: Order side placed when triggered
+          enum: [BUY, SELL]
+        positionSide:
+          type: string
+          description: Position side (may be empty string)
+          enum: [BOTH, LONG, SHORT]
+        type:
+          type: string
+          description: Order type placed when triggered
+          enum: [LIMIT, IOC, FOK, POST, MARKET_QTY, MARKET_AMT, CLOSE]
+        size:
+          type: string
+          description: "Order quantity in base currency (empty string for `MARKET_AMT` / `CLOSE`)"
+        price:
+          type: string
+          description: "Order limit price (empty string for `MARKET_QTY` / `MARKET_AMT` / `CLOSE`)"
+        amount:
+          type: string
+          description: "Order amount in quote currency (returned when non-empty, e.g. `MARKET_AMT`)"
+        state:
+          type: string
+          description: "Trigger order lifecycle state. `WAITING`: pending activation; `SUBMITTED`: active and watching price; `TRIGGERED`: triggered (terminal); `CANCELED`: canceled (terminal); `REJECTED`: rejected (terminal)."
+          enum: [WAITING, SUBMITTED, CANCELED, REJECTED, TRIGGERED]
+        createdTime:
+          type: integer
+          format: int64
+          description: Creation time in milliseconds
+        updatedTime:
           type: integer
           format: int64
           description: Last update time in milliseconds
