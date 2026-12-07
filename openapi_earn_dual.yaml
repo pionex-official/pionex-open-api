@@ -572,7 +572,7 @@ paths:
         {
           "base": "BTC",
           "productId": "BTC-USDXO-260402-68000-P-USDT",
-          "clientDualId": "my-order-001",
+          "clientDualId": "550e8400-e29b-41d4-a716-446655440000",
           "currencyAmount": "100",
           "profit": "0.0039"
         }
@@ -583,7 +583,7 @@ paths:
         {
           "result": true,
           "data": {
-            "clientDualId": "my-order-001",
+            "clientDualId": "550e8400-e29b-41d4-a716-446655440000",
             "state": "CONFIRMED"
           },
           "timestamp": 1775027817297
@@ -630,7 +630,7 @@ paths:
         {
           "base": "BTC",
           "productId": "BTC-USDXO-260402-68000-P-USDT",
-          "clientDualId": "my-order-001"
+          "clientDualId": "550e8400-e29b-41d4-a716-446655440000"
         }
         ```
 
@@ -639,7 +639,7 @@ paths:
         {
           "result": true,
           "data": {
-            "clientDualId": "my-order-001"
+            "clientDualId": "550e8400-e29b-41d4-a716-446655440000"
           },
           "timestamp": 1775027817297
         }
@@ -683,7 +683,7 @@ paths:
         ```json
         {
           "base": "BTC",
-          "clientDualIds": ["my-order-001", "my-order-002"]
+          "clientDualIds": ["550e8400-e29b-41d4-a716-446655440000", "b2d34d26-828a-4c3e-9b53-161305f614f9"]
         }
         ```
       operationId: dualGetInvests
@@ -811,7 +811,7 @@ paths:
         ```json
         {
           "base": "BTC",
-          "clientDualId": "my-order-001"
+          "clientDualId": "550e8400-e29b-41d4-a716-446655440000"
         }
         ```
 
@@ -820,7 +820,7 @@ paths:
         {
           "result": true,
           "data": {
-            "clientDualId": "my-order-001"
+            "clientDualId": "550e8400-e29b-41d4-a716-446655440000"
           },
           "timestamp": 1774959429596
         }
@@ -1154,8 +1154,11 @@ components:
           example: BTC
         clientDualId:
           type: string
-          description: "Client-assigned order ID used as an idempotency key. Recommended to avoid duplicate orders."
-          example: my-order-001
+          description: |
+            Client-generated order ID used as an idempotency key. Generate a standard,
+            hyphenated UUID v4 for each new order. Reuse the same ID when retrying
+            the same order to avoid duplicate orders.
+          example: 550e8400-e29b-41d4-a716-446655440000
         productId:
           type: string
           description: Product ID to invest in
@@ -1179,7 +1182,7 @@ components:
         clientDualId:
           type: string
           description: Client-assigned dual investment order ID
-          example: my-order-001
+          example: 550e8400-e29b-41d4-a716-446655440000
         state:
           type: string
           description: Investment state after creation (e.g. `CONFIRMED`)
@@ -1201,7 +1204,7 @@ components:
         clientDualId:
           type: string
           description: Client-assigned dual investment order ID
-          example: my-order-001
+          example: 550e8400-e29b-41d4-a716-446655440000
 
     DualRevokeInvestData:
       type: object
@@ -1209,7 +1212,7 @@ components:
         clientDualId:
           type: string
           description: Client-assigned dual investment order ID
-          example: my-order-001
+          example: 550e8400-e29b-41d4-a716-446655440000
 
     # ─── Dual Get Invests ────────────────────────────────────
     DualGetInvestsRequest:
@@ -1224,7 +1227,7 @@ components:
           items:
             type: string
           description: List of client-assigned dual investment order IDs to query
-          example: ["my-order-001", "my-order-002"]
+          example: ["550e8400-e29b-41d4-a716-446655440000", "b2d34d26-828a-4c3e-9b53-161305f614f9"]
 
     # ─── Dual Invest Records (shared by /invests and /records) ─
     DualInvestRecordsData:
@@ -1241,7 +1244,7 @@ components:
         clientDualId:
           type: string
           description: Client-assigned dual investment order ID
-          example: my-order-001
+          example: 550e8400-e29b-41d4-a716-446655440000
         state:
           type: string
           description: Investment state
@@ -1340,7 +1343,7 @@ components:
         clientDualId:
           type: string
           description: Client-assigned dual investment order ID to collect
-          example: my-order-001
+          example: 550e8400-e29b-41d4-a716-446655440000
         productId:
           type: string
           description: Product ID
@@ -1352,4 +1355,4 @@ components:
         clientDualId:
           type: string
           description: Client-assigned dual investment order ID
-          example: my-order-001
+          example: 550e8400-e29b-41d4-a716-446655440000
