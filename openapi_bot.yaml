@@ -2,7 +2,7 @@ openapi: 3.0.3
 info:
   title: Pionex Bot Open API
   description: |
-    Pionex cryptocurrency exchange Bot RESTful API - Bot Order List & Futures Grid Bot & Spot Grid Bot endpoints.
+    Pionex cryptocurrency exchange Bot RESTful API - Bot Order List & Futures Grid Bot & Futures Martingale Bot & Spot Grid Bot endpoints.
 
     # General Info
 
@@ -72,6 +72,8 @@ info:
     - `POST /api/v1/bot/orders/futuresGrid/checkParams` — Check futures grid parameters
     - `POST /api/v1/bot/orders/futuresGrid/adjustParamsCheck` — Check futures grid adjust parameters (dry-run)
     - `POST /api/v1/bot/orders/futuresGrid/reduceCheck` — Check futures grid reduce (dry-run)
+    - `GET /api/v1/bot/orders/futuresMartingale/order` — Get futures martingale order
+    - `POST /api/v1/bot/orders/futuresMartingale/checkParams` — Check futures martingale parameters
     - `POST /api/v1/bot/orders/spotGrid/checkParams` — Check spot grid parameters
     - `POST /api/v1/bot/orders/smartCopy/checkParams` — Check smart copy parameters
     - `GET /api/v1/bot/orders/smartCopy/order` — Get smart copy order
@@ -98,6 +100,12 @@ info:
     - `POST /api/v1/bot/orders/futuresGrid/reduceMarginCheck` — Check futures grid reduce margin (dry-run)
     - `POST /api/v1/bot/orders/futuresGrid/reduceMargin` — Reduce margin of futures grid order
     - `POST /api/v1/bot/orders/futuresGrid/updateTriggerProfitLoss` — Set / update / clear take-profit & stop-loss of a running futures grid order
+    - `POST /api/v1/bot/orders/futuresMartingale/create` — Create futures martingale order
+    - `POST /api/v1/bot/orders/futuresMartingale/cancel` — Cancel futures martingale order
+    - `POST /api/v1/bot/orders/futuresMartingale/addMarginCheck` — Check futures martingale add margin (dry-run)
+    - `POST /api/v1/bot/orders/futuresMartingale/addMargin` — Add margin to futures martingale order
+    - `POST /api/v1/bot/orders/futuresMartingale/reduceMarginCheck` — Check futures martingale reduce margin (dry-run)
+    - `POST /api/v1/bot/orders/futuresMartingale/reduceMargin` — Reduce margin of futures martingale order
     - `POST /api/v1/bot/orders/spotGrid/create` — Create spot grid order
     - `POST /api/v1/bot/orders/spotGrid/adjustParams` — Adjust spot grid parameters
     - `POST /api/v1/bot/orders/spotGrid/investIn` — Add investment to spot grid
@@ -121,6 +129,8 @@ tags:
     description: Bot order list query (private)
   - name: Futures Grid
     description: Futures Grid Bot management (private)
+  - name: Futures Martingale
+    description: Futures Martingale (DCA) Bot management (private)
   - name: Spot Grid
     description: Spot Grid Bot management (private)
   - name: Smart Copy
@@ -169,7 +179,7 @@ paths:
           in: query
           description: |
             Order type filter. Can pass multiple values. If omitted, returns all types.
-            Supported values: `futures_grid`, `future_hedge_grid` (Cross Margin Futures Grid), `spot_grid`, `smart_copy`.
+            Supported values: `futures_grid`, `future_hedge_grid` (Cross Margin Futures Grid), `futures_martingale` (Futures Martingale), `spot_grid`, `smart_copy`.
           schema:
             type: array
             items:
@@ -1024,6 +1034,368 @@ paths:
                     properties:
                       data:
                         $ref: '#/components/schemas/FuturesGridTriggerProfitLossResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  # -------------------------------------------------------------------------
+  # Futures Martingale
+  # -------------------------------------------------------------------------
+
+  /api/v1/bot/orders/futuresMartingale/order:
+    get:
+      tags: [Futures Martingale]
+      summary: Get futures martingale order
+      description: |
+        Query a single futures martingale (DCA) bot order by ID.
+        Internal fields (`keyId`, `buOrderData.actionId`) are stripped from the response.
+        Weight: 1.
+      operationId: getFuturesMartingaleOrder
+      security:
+        - apiKey: []
+      parameters:
+        - $ref: '#/components/parameters/Timestamp'
+        - name: buOrderId
+          in: query
+          required: true
+          description: Bot order ID (36-character UUID)
+          schema:
+            type: string
+            minLength: 36
+            maxLength: 36
+        - name: lang
+          in: query
+          description: Language code (max 16 ASCII characters)
+          schema:
+            type: string
+            maxLength: 16
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/BaseResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/FuturesMartingaleOrder'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/bot/orders/futuresMartingale/checkParams:
+    post:
+      tags: [Futures Martingale]
+      summary: Check futures martingale parameters
+      description: |
+        Validate futures martingale (DCA) creation parameters and calculate `minInvestment`, `maxInvestment`,
+        margin breakdown, estimated liquidation prices, and optional preview orders without creating an order.
+        Uses the server-side live market price (or `condition` trigger price when set); `openPrice` is not accepted.
+        Weight: 1.
+
+        **Extra Margin Modes** (controlled by `extraMargin`):
+
+        | | `extraMargin=false` (Manual, default) | `extraMargin=true` (Auto-split) |
+        |---|---|---|
+        | `quoteInvestment` meaning | Trading capital only | Total input (auto-split into trading capital + extra margin) |
+        | `extraMarginAmount` | User-specified extra margin on top of `quoteInvestment` | Typically omitted; system auto-calculates |
+        | `estimateInvestment` | = `quoteInvestment` | < `quoteInvestment` (trading capital portion) |
+        | `estimateExtraMargin` | = `extraMarginAmount` | Auto-calculated from risk table |
+        | `minInvestment` / `maxInvestment` | Range for trading capital (excl. extra margin) | Range for total input (incl. extra margin) |
+
+        **Allowed `volumeScale` values and `safetyOrders` caps** (when `priceScaleType` is `percentage` or `fixed_num`):
+
+        | `volumeScale` | `1` | `1.1` | `1.2` | `1.3` | `1.4` | `1.5` | `1.6` | `1.7` | `1.8` | `1.9` | `2` |
+        |---|---|---|---|---|---|---|---|---|---|---|---|
+        | Max `safetyOrders` | 500 | 100 | 50 | 40 | 35 | 30 | 25 | 20 | 20 | 20 | 20 |
+
+        **Business error codes** (returned in `code` when `result` is `false`):
+        `BOT_INVALID_ARGUMENT`, `BOT_FM_INVALID_LEVERAGE`, `BOT_FM_TAKE_PROFIT_INVALID`,
+        `BOT_FM_LOOP_COUNT_INVALID`, `BOT_FM_INVEST_BELOW_MIN`, `BOT_FM_INVEST_ABOVE_MAX`.
+      operationId: checkFuturesMartingaleParams
+      security:
+        - apiKey: []
+      parameters:
+        - $ref: '#/components/parameters/Timestamp'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CheckFuturesMartingaleParamsRequest'
+      responses:
+        '200':
+          description: Validation and estimation result
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/BaseResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/FuturesMartingaleCheckParamsData'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/bot/orders/futuresMartingale/create:
+    post:
+      tags: [Futures Martingale]
+      summary: Create futures martingale order
+      description: |
+        Create a new single-coin futures martingale (DCA) bot order.
+        Uses a strict whitelist of request fields; client-supplied `openPrice` is ignored
+        (the server fetches the live market price or uses `condition`).
+        Validates ACL leverage/symbol whitelists (default leverage cap is 20x without unlimited-leverage
+        permission), parameter bounds, and available account balance (`quoteInvestment + extraMargin`)
+        before submitting. Returns `{buOrderId, status: "prepare"}`.
+        Weight: 1.
+
+        **Business error codes** (returned in `code` when `result` is `false`):
+        `BOT_INVALID_ARGUMENT`, `BOT_FM_INVALID_LEVERAGE`, `BOT_FM_INVALID_SYMBOL`,
+        `BOT_FM_INSUFFICIENT_BALANCE`, `BOT_FM_INVEST_BELOW_MIN`, `BOT_FM_INVEST_ABOVE_MAX`,
+        `BOT_FM_TAKE_PROFIT_INVALID`, `BOT_FM_LOOP_COUNT_INVALID`,
+        `BOT_FM_HAS_OPENING_ORDER`, `BOT_FM_RATE_LIMITED_CREATE`.
+      operationId: createFuturesMartingaleOrder
+      security:
+        - apiKey: []
+      parameters:
+        - $ref: '#/components/parameters/Timestamp'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateFuturesMartingaleRequest'
+      responses:
+        '200':
+          description: Order creation accepted
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/BaseResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/CreateFuturesMartingaleResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/bot/orders/futuresMartingale/cancel:
+    post:
+      tags: [Futures Martingale]
+      summary: Cancel futures martingale order
+      description: |
+        Close and cancel a single-coin futures martingale (DCA) bot order.
+        Multi-coin futures martingale orders are not supported.
+        Already closed orders short-circuit with `BOT_ORDER_ALREADY_CLOSED`.
+        Weight: 1.
+
+        **Business error codes** (returned in `code` when `result` is `false`):
+        `BOT_INVALID_ARGUMENT`, `BOT_ORDER_ALREADY_CLOSED`, `BOT_FM_ORDER_INVALID_STATUS`.
+      operationId: cancelFuturesMartingaleOrder
+      security:
+        - apiKey: []
+      parameters:
+        - $ref: '#/components/parameters/Timestamp'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CancelFuturesMartingaleRequest'
+      responses:
+        '200':
+          description: Order cancellation accepted
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/BaseResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: string
+                        example: success
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/bot/orders/futuresMartingale/addMarginCheck:
+    post:
+      tags: [Futures Martingale]
+      summary: Check futures martingale add margin (dry-run)
+      description: |
+        Validate whether the add-margin amount is valid for a single-coin futures martingale order
+        and return estimated liquidation prices before and after the change, without executing.
+        Direction is fixed server-side to `in`, and the market price (or `condition` price for
+        condition-locked orders) is resolved server-side.
+        Weight: 1.
+
+        On business validation failure (e.g. non-positive amount with reason `AMOUNT_TOO_SMALL`),
+        returns `result=false` with `code: BOT_INVALID_ARGUMENT` and `data` containing the check result.
+        Other error codes: `BOT_FM_ORDER_INVALID_STATUS`.
+      operationId: addMarginFuturesMartingaleCheck
+      security:
+        - apiKey: []
+      parameters:
+        - $ref: '#/components/parameters/Timestamp'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FuturesMartingaleMarginCheckRequest'
+      responses:
+        '200':
+          description: |
+            Check result. On success: `result=true` with estimate data.
+            On validation failure: `result=false` with `code`, `message`, and `data`.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/BaseResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/FuturesMartingaleMarginCheckResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/bot/orders/futuresMartingale/addMargin:
+    post:
+      tags: [Futures Martingale]
+      summary: Add margin to futures martingale order
+      description: |
+        Transfer margin into a single-coin futures martingale order.
+        Validates order ownership, status, `coin` (defaults to order's `quote`), `amount > 0`,
+        `addMarginCheck`, and available account balance, then executes asynchronously.
+        Weight: 1.
+
+        **Business error codes** (returned in `code` when `result` is `false`):
+        `BOT_INVALID_ARGUMENT`, `BOT_FM_ORDER_INVALID_STATUS`,
+        `BOT_FM_INSUFFICIENT_BALANCE`, `BOT_FM_TRANSFER_IN_PROGRESS`.
+      operationId: addMarginFuturesMartingale
+      security:
+        - apiKey: []
+      parameters:
+        - $ref: '#/components/parameters/Timestamp'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FuturesMartingaleMarginTransferRequest'
+      responses:
+        '200':
+          description: Add margin accepted (async)
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/BaseResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/FuturesMartingaleMarginTransferResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/bot/orders/futuresMartingale/reduceMarginCheck:
+    post:
+      tags: [Futures Martingale]
+      summary: Check futures martingale reduce margin (dry-run)
+      description: |
+        Validate whether the reduce-margin amount is valid (subject to the `maxAmount` hard limit)
+        for a single-coin futures martingale order and return `maxAmount` along with estimated
+        liquidation prices before and after the change, without executing.
+        Weight: 1.
+
+        Exceeding `maxAmount` returns `result=false` with `code: BOT_FM_EXCEEDS_MAX_MARGIN`,
+        `message: EXCEEDS_MAX_AMOUNT`, and `data` containing `checkResult: false`, `reason: EXCEEDS_MAX_AMOUNT`,
+        `maxAmount`, and before/after liquidation prices.
+        Other error codes: `BOT_INVALID_ARGUMENT`, `BOT_FM_ORDER_INVALID_STATUS`.
+      operationId: reduceMarginFuturesMartingaleCheck
+      security:
+        - apiKey: []
+      parameters:
+        - $ref: '#/components/parameters/Timestamp'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FuturesMartingaleMarginCheckRequest'
+      responses:
+        '200':
+          description: |
+            Check result. On success: `result=true` with estimate data.
+            On validation failure: `result=false` with `code`, `message`, and `data`.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/BaseResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/FuturesMartingaleMarginCheckResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/bot/orders/futuresMartingale/reduceMargin:
+    post:
+      tags: [Futures Martingale]
+      summary: Reduce margin of futures martingale order
+      description: |
+        Transfer margin out of a single-coin futures martingale order.
+        Validates order ownership, status, `coin` (defaults to order's `quote`), `amount > 0`,
+        and `reduceMarginCheck` (enforcing `maxAmount`), then executes asynchronously.
+        Weight: 1.
+
+        **Business error codes** (returned in `code` when `result` is `false`):
+        `BOT_INVALID_ARGUMENT`, `BOT_FM_ORDER_INVALID_STATUS`,
+        `BOT_FM_EXCEEDS_MAX_MARGIN`, `BOT_FM_TRANSFER_IN_PROGRESS`.
+      operationId: reduceMarginFuturesMartingale
+      security:
+        - apiKey: []
+      parameters:
+        - $ref: '#/components/parameters/Timestamp'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FuturesMartingaleMarginTransferRequest'
+      responses:
+        '200':
+          description: Reduce margin accepted (async)
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/BaseResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/FuturesMartingaleMarginTransferResponse'
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
@@ -1889,7 +2261,7 @@ components:
         buOrderType:
           type: string
           description: |
-            Bot order type. Supported values: `futures_grid`, `future_hedge_grid` (Cross Margin Futures Grid), `spot_grid`, `smart_copy`.
+            Bot order type. Supported values: `futures_grid`, `future_hedge_grid` (Cross Margin Futures Grid), `futures_martingale` (Futures Martingale), `spot_grid`, `smart_copy`.
         buOrderId:
           type: string
           description: Bot order ID
@@ -1959,6 +2331,7 @@ components:
             Order detail data. The structure depends on `buOrderType`:
             `futures_grid` -> `FuturesGridOrderData`,
             `future_hedge_grid` -> `FutureHedgeGridOrderData`,
+            `futures_martingale` -> `FuturesMartingaleOrderData`,
             `spot_grid` -> `SpotGridOrderData`,
             `smart_copy` -> `SmartCopyOrderData`
 
@@ -3514,6 +3887,854 @@ components:
           description: Echo of the trigger settings that were applied.
           items:
             $ref: '#/components/schemas/FuturesGridTriggerProfitLossItem'
+
+    # =========================================================================
+    # Futures Martingale schemas
+    # =========================================================================
+
+    FuturesMartingaleOrder:
+      type: object
+      description: |
+        Futures martingale (DCA) bot order detail returned by `GET /api/v1/bot/orders/futuresMartingale/order`.
+        Internal fields (`keyId` and `buOrderData.actionId`) are stripped.
+      properties:
+        buOrderType:
+          type: string
+          description: Bot order type (`futures_martingale`)
+          example: futures_martingale
+        buOrderId:
+          type: string
+          description: Bot order ID
+        userId:
+          type: string
+          description: User ID
+        exchange:
+          type: string
+          description: Exchange identifier
+          example: pionex.v2
+        base:
+          type: string
+          description: Base currency (e.g. `BTC.PERP`)
+          example: BTC.PERP
+        quote:
+          type: string
+          description: Quote currency
+          example: USDT
+        status:
+          type: string
+          description: Order status (`open`, `canceling`, `closed`, etc.)
+        createTime:
+          type: integer
+          format: int64
+          description: Creation timestamp in milliseconds
+        closeTime:
+          type: integer
+          format: int64
+          description: Close timestamp in milliseconds
+        copyFrom:
+          type: string
+          description: Copy source order ID
+        copyType:
+          type: string
+          description: Copy type
+        strategyId:
+          type: string
+          description: Strategy ID
+        canceling:
+          type: boolean
+          description: Whether the order is currently canceling
+        note:
+          type: string
+          description: Order note
+        closeNote:
+          type: string
+          description: Close note
+        customizeName:
+          type: string
+          description: Custom name
+        botName:
+          type: string
+          description: Bot name
+        groupId:
+          type: string
+          description: Bound group ID
+        copyBotOrderId:
+          type: string
+          description: Copy bot order ID
+        buOrderData:
+          $ref: '#/components/schemas/FuturesMartingaleOrderData'
+
+    FuturesMartingaleOrderData:
+      type: object
+      description: |
+        Order detail data for futures martingale (`futures_martingale`).
+        Empty string fields are omitted from the serialized response.
+      properties:
+        buOrderId:
+          type: string
+          description: Bot order ID
+        trend:
+          type: string
+          description: "Strategy direction: `long` or `short`"
+          enum: [long, short]
+        status:
+          type: string
+          description: |
+            Bot strategy status (e.g. `prepare`, `lock_currency`, `condition_lock`,
+            `open_position`, `running`, `main_loop`, `paused`, `close_position`,
+            `unlock_currency`, `canceled`)
+        leverage:
+          type: string
+          description: Effective leverage multiplier
+        setLeverage:
+          type: string
+          description: Configured leverage multiplier
+        quoteInvestment:
+          type: string
+          description: Current quote investment amount
+        initQuoteInvestment:
+          type: string
+          description: Initial quote investment amount
+        requiredInvestment:
+          type: string
+          description: Required investment amount
+        usdtInvestment:
+          type: string
+          description: Current USDT-equivalent investment amount
+        initUsdtInvestment:
+          type: string
+          description: Initial USDT-equivalent investment amount
+        marginBalance:
+          type: string
+          description: Current margin balance
+        extraMargin:
+          type: string
+          description: Current extra margin amount
+        initExtraMargin:
+          type: string
+          description: Initial extra margin amount
+        investCoin:
+          type: string
+          description: Investment currency
+        investmentFrom:
+          type: string
+          description: Funding source (e.g. `USER`)
+        subOrderType:
+          type: string
+          description: Sub-order type
+        isMulti:
+          type: boolean
+          description: Whether this is a multi-coin futures martingale order
+        maxActiveCoins:
+          type: integer
+          format: int64
+          description: Maximum active coins (multi-coin orders)
+        loopCount:
+          type: integer
+          format: int64
+          description: Configured loop count (`0` = unlimited)
+        roundCount:
+          type: integer
+          format: int64
+          description: Completed round count
+        roundCount24h:
+          type: integer
+          format: int64
+          description: Completed round count in the last 24 hours
+        currentRound:
+          type: integer
+          format: int64
+          description: Current round number
+        currentRoundBase:
+          type: string
+          description: Base currency of the current round
+        currentRoundOpenPrice:
+          type: string
+          description: Open price of the current round
+        currentRoundClosePrice:
+          type: string
+          description: Close price of the current round
+        currentRoundOpenAmount:
+          type: string
+          description: Open notional amount of the current round
+        currentRoundInvestInAmount:
+          type: string
+          description: Invest-in notional amount of the current round
+        currentRoundStatus:
+          type: string
+          description: Current round status
+        isCurrentRoundOpen:
+          type: boolean
+          description: Whether the current round has an open position
+        profit:
+          type: string
+          description: Total martingale round profit
+        totalRealizedProfit:
+          type: string
+          description: Total realized profit
+        profitWithdrawn:
+          type: string
+          description: Withdrawn profit
+        totalVolume:
+          type: string
+          description: Total traded volume
+        totalFee:
+          type: string
+          description: Total trading fees
+        totalFundingFee:
+          type: string
+          description: Total funding fees
+        poolRatio:
+          type: string
+          description: Pool ratio
+        shareRatio:
+          type: string
+          description: Profit sharing ratio
+        shareProfit:
+          type: string
+          description: Profit shared amount
+        lossStopType:
+          type: string
+          description: "Stop loss type (`profit_ratio`)"
+        lossStop:
+          type: string
+          description: Stop loss threshold
+        lossStopDelay:
+          type: integer
+          format: int64
+          description: Stop loss delay in seconds
+        profitStopType:
+          type: string
+          description: "Take profit stop type (`profit_ratio`)"
+        profitStop:
+          type: string
+          description: Take profit stop threshold
+        profitStopDelay:
+          type: integer
+          format: int64
+          description: Take profit stop delay in seconds
+        unrealizedLossStop:
+          type: string
+          description: Unrealized loss stop threshold
+        riskStatus:
+          type: string
+          description: Risk status
+        marginStatus:
+          type: string
+          description: Margin status
+        notionalStatus:
+          type: string
+          description: Notional status
+        placedStatus:
+          type: string
+          description: Order placement status
+        openManualStatus:
+          type: integer
+          format: int32
+          description: Manual open status
+        reasonBy:
+          type: string
+          description: Close reason
+        closeSellModel:
+          type: string
+          description: Close sell mode (`TO_QUOTE`, `TO_USDT`)
+        openQuotePrice:
+          type: string
+          description: Quote price in USDT at open
+        initQuotePrice:
+          type: string
+          description: Initial quote price in USDT
+        closedQuotePrice:
+          type: string
+          description: Quote price in USDT at close
+        quoteAmountBeforeSell:
+          type: string
+          description: Quote amount before close sell
+        quoteAmountSell:
+          type: string
+          description: Quote amount sold on close
+        quoteSellPrice:
+          type: string
+          description: Quote sell price on close
+        unlockQuoteAmount:
+          type: string
+          description: Quote amount returned to main account
+        unlockUsdtAmount:
+          type: string
+          description: USDT amount returned to main account
+        adjustOriginPosition:
+          type: string
+          description: Original position before adjustment
+        adjustDeltaPosition:
+          type: string
+          description: Position delta from adjustment
+        uiExtraData:
+          type: string
+          description: UI extra metadata
+        trx24h:
+          type: integer
+          format: int64
+          description: Transaction count in the last 24 hours
+        portfolio:
+          type: array
+          description: Per-symbol strategy parameters and runtime state
+          items:
+            $ref: '#/components/schemas/FuturesMartingalePortfolioItem'
+
+    FuturesMartingalePortfolioItem:
+      type: object
+      description: Per-symbol configuration and runtime metrics of a futures martingale order
+      properties:
+        buOrderId:
+          type: string
+          description: Bot order ID
+        base:
+          type: string
+          description: Base currency (e.g. `BTC.PERP`)
+          example: BTC.PERP
+        priceScaleType:
+          type: string
+          description: "Safety-order price scaling mode: `percentage`, `fixed_num`, or `custom`"
+          enum: [percentage, fixed_num, custom]
+        priceScaleParam:
+          type: string
+          description: "Price scale parameter (decimal string for `percentage`/`fixed_num`, JSON string for `custom`)"
+        takeProfitRatio:
+          type: string
+          description: Per-round take-profit ratio
+        safetyOrders:
+          type: integer
+          format: int64
+          description: Maximum number of safety orders
+        maxActiveSafetyOrders:
+          type: integer
+          format: int64
+          description: Maximum concurrently active safety orders
+        volumeScale:
+          type: string
+          description: Safety-order volume multiplier
+        condition:
+          type: string
+          description: Conditional trigger price
+        conditionDirection:
+          type: integer
+          format: int64
+          description: "Conditional trigger direction (`1`: >= trigger, `-1`: <= trigger)"
+        triggerTime:
+          type: integer
+          format: int64
+          description: Condition trigger timestamp in milliseconds
+        stopScalingPrice:
+          type: string
+          description: Upper price limit to stop placing safety orders
+        stopScalingPriceBottom:
+          type: string
+          description: Lower price limit to stop placing safety orders
+        takeProfitTrailingPercentage:
+          type: string
+          description: Trailing take-profit callback ratio
+        priceScaleTrailingPercentage:
+          type: string
+          description: Trailing safety-order callback ratio
+        signalType:
+          type: string
+          description: Entry signal type
+        signalParam:
+          type: string
+          description: Entry signal parameters
+        indicators:
+          type: string
+          description: Indicator configuration
+        openPrice:
+          type: string
+          description: Initial open price
+        initPrice:
+          type: string
+          description: Price at creation
+        initBaseAmount:
+          type: string
+          description: Initial base amount
+        position:
+          type: string
+          description: Current position size (positive for long, negative for short)
+        positionOpenPrice:
+          type: string
+          description: Current average position entry price (omitted when `position` is 0)
+        closedPrice:
+          type: string
+          description: Close price
+        closedPosition:
+          type: string
+          description: Closed position size
+        roundCount:
+          type: integer
+          format: int64
+          description: Total completed rounds for this symbol
+        profitRoundCount:
+          type: integer
+          format: int64
+          description: Profitable round count for this symbol
+        currentRound:
+          type: integer
+          format: int64
+          description: Current round number
+        currentRoundClosePrice:
+          type: string
+          description: Current round close price
+        lossStopRatio:
+          type: string
+          description: Stop-loss ratio
+        liquidationTriggered:
+          type: boolean
+          description: Whether liquidation was triggered
+        liquidationPrice:
+          type: string
+          description: Actual liquidation price
+        liquidationFee:
+          type: string
+          description: Liquidation fee
+        liquidationPosition:
+          type: string
+          description: Liquidated position size
+        estimateLiquidationPriceUp:
+          type: string
+          description: Estimated upward liquidation price
+        estimateLiquidationPriceDown:
+          type: string
+          description: Estimated downward liquidation price
+        totalVolume:
+          type: string
+          description: Total traded volume for this symbol
+        fee:
+          type: string
+          description: Total trading fees for this symbol
+        fundingFee:
+          type: string
+          description: Total funding fees for this symbol
+        realizedProfit:
+          type: string
+          description: Realized profit for this symbol
+        profit:
+          type: string
+          description: Round profit for this symbol
+        isDeleted:
+          type: boolean
+          description: Whether this portfolio entry is deleted
+
+    FuturesMartingaleCustomPriceScaleItem:
+      type: object
+      required: [priceScale, shares]
+      description: Single level in a custom safety-order price/share curve
+      properties:
+        priceScale:
+          type: string
+          description: |
+            Price step ratio for this level as a decimal string.
+            Level `0` (initial order) must be `"0"` (defaults to `"0"` if empty);
+            subsequent levels (`1..safetyOrders`) must be within `[0.001, 0.15]` (0.1%–15%).
+          example: "0.02"
+        shares:
+          type: string
+          description: Positive integer string representing position shares allocated to this level
+          example: "2"
+
+    FuturesMartingaleCustomPriceScale:
+      type: object
+      required: [data]
+      description: |
+        Structured custom price-scale configuration used when `priceScaleType=custom`.
+        `data` length must equal `safetyOrders + 1` (initial order + `safetyOrders` safety orders),
+        up to 501 levels and 64 KB serialized JSON.
+      properties:
+        data:
+          type: array
+          minItems: 2
+          maxItems: 501
+          description: Per-level price scale and share definitions (index 0 = initial order, 1..N = safety orders)
+          items:
+            $ref: '#/components/schemas/FuturesMartingaleCustomPriceScaleItem'
+
+    FuturesMartingalePreviewOrder:
+      type: object
+      description: Estimated per-level order preview returned when `includePreview=true`
+      properties:
+        baseAmount:
+          type: string
+          description: Base currency quantity for this level
+        quoteAmount:
+          type: string
+          description: Quote currency notional amount for this level
+        openPrice:
+          type: string
+          description: Order trigger/limit price for this level
+        averagePrice:
+          type: string
+          description: Cumulative average position entry price after this level fills
+
+    CheckFuturesMartingaleParamsRequest:
+      type: object
+      required: [base, quote, buOrderData]
+      properties:
+        base:
+          type: string
+          maxLength: 32
+          description: "Base currency, must end with `.PERP`"
+          example: BTC.PERP
+        quote:
+          type: string
+          maxLength: 32
+          description: Quote currency
+          example: USDT
+        buOrderData:
+          $ref: '#/components/schemas/CheckFuturesMartingaleParamsOrderData'
+
+    CheckFuturesMartingaleParamsOrderData:
+      type: object
+      required: [trend, leverage, priceScaleType, priceScaleParam, safetyOrders]
+      description: Whitelisted parameter check payload for futures martingale
+      properties:
+        trend:
+          type: string
+          description: "Strategy direction: `long` or `short`"
+          enum: [long, short]
+        leverage:
+          type: integer
+          format: int64
+          description: Leverage multiplier (1 to symbol's maximum leverage in risk table)
+          example: 5
+        priceScaleType:
+          type: string
+          description: "Safety-order price scaling mode: `percentage`, `fixed_num`, or `custom`"
+          enum: [percentage, fixed_num, custom]
+        priceScaleParam:
+          oneOf:
+            - type: string
+            - $ref: '#/components/schemas/FuturesMartingaleCustomPriceScale'
+          description: |
+            Price scale parameter.
+            - `percentage`: decimal string in `[0.001, 0.15]` (e.g. `"0.02"` for 2%).
+            - `fixed_num`: decimal string in `(0, 10000]` and `>=` minimum price tick; for `long`, `openPrice - priceScaleParam * safetyOrders` must be `> 0`.
+            - `custom`: object `{ "data": [{ "priceScale": "0", "shares": "1" }, ...] }` with `safetyOrders + 1` entries.
+        volumeScale:
+          type: string
+          description: |
+            Safety-order volume multiplier. Required for `percentage` and `fixed_num`
+            (supported values: `"1"`, `"1.1"`, `"1.2"`, `"1.3"`, `"1.4"`, `"1.5"`, `"1.6"`, `"1.7"`, `"1.8"`, `"1.9"`, `"2"`).
+            Ignored and fixed to `"1"` when `priceScaleType=custom`.
+          example: "1.5"
+        safetyOrders:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 500
+          description: Maximum number of safety orders (1–500, further capped by `volumeScale`)
+          example: 3
+        takeProfitRatio:
+          type: string
+          description: "Optional take-profit ratio per round (`long`: `[0.002, 9.99]`, `short`: `[0.002, 0.999]`)"
+          example: "0.02"
+        loopCount:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 1000
+          description: Number of strategy cycles (`0` = unlimited, or `1`–`1000`)
+          default: 0
+        quoteInvestment:
+          type: string
+          description: |
+            Investment amount in quote currency (non-negative decimal string).
+            Pass a positive amount to calculate full estimates, liquidation prices, and optional `previewOrders`.
+          example: "500"
+        extraMargin:
+          type: boolean
+          default: false
+          description: |
+            Whether to auto-split `quoteInvestment` into trading capital and extra margin based on the risk table.
+            - `false` (default): `quoteInvestment` is trading capital only; add extra margin via `extraMarginAmount`.
+            - `true`: `quoteInvestment` is total input and is auto-split.
+        extraMarginAmount:
+          type: string
+          description: "Additional margin amount in quote currency (non-negative decimal; effective when `extraMargin=false`)"
+        condition:
+          type: string
+          description: Conditional trigger price (positive decimal). When set, used as the reference open price instead of live market price.
+        conditionDirection:
+          type: integer
+          format: int64
+          enum: [1, -1]
+          description: "Conditional trigger direction (required when `condition` is set): `1` (price rises to `>= condition`), `-1` (price drops to `<= condition`)"
+        includePreview:
+          type: boolean
+          default: false
+          description: "When `true` and `quoteInvestment > 0`, returns `previewOrders` in the response"
+
+    FuturesMartingaleCheckParamsData:
+      type: object
+      description: Futures martingale parameter check and estimation result
+      properties:
+        minInvestment:
+          type: string
+          description: Minimum allowed `quoteInvestment`
+        maxInvestment:
+          type: string
+          description: Maximum allowed `quoteInvestment`
+        estimateInvestment:
+          type: string
+          description: Estimated trading capital investment
+        estimateExtraMargin:
+          type: string
+          description: Estimated extra margin reserve
+        estimateFee:
+          type: string
+          description: Estimated trading fee
+        estimatePositionOccupyMargin:
+          type: string
+          description: Estimated margin occupied by the initial position
+        estimateOrderOccupyMargin:
+          type: string
+          description: Estimated margin occupied by pending safety orders
+        estimateLiquidationPriceUp:
+          type: string
+          description: Estimated upward liquidation price
+        estimateLiquidationPriceDown:
+          type: string
+          description: Estimated downward liquidation price
+        previewOrders:
+          type: array
+          description: Per-level order preview (returned only when `includePreview=true` and `quoteInvestment > 0`)
+          items:
+            $ref: '#/components/schemas/FuturesMartingalePreviewOrder'
+
+    CreateFuturesMartingaleRequest:
+      type: object
+      required: [base, quote, buOrderData]
+      properties:
+        base:
+          type: string
+          maxLength: 32
+          description: "Base currency, must end with `.PERP`"
+          example: BTC.PERP
+        quote:
+          type: string
+          maxLength: 32
+          description: Quote currency
+          example: USDT
+        buOrderData:
+          $ref: '#/components/schemas/CreateFuturesMartingaleOrderData'
+
+    CreateFuturesMartingaleOrderData:
+      type: object
+      required: [trend, leverage, quoteInvestment, priceScaleType, priceScaleParam, safetyOrders, takeProfitRatio]
+      description: Whitelisted order creation payload for single-coin futures martingale
+      properties:
+        trend:
+          type: string
+          description: "Strategy direction: `long` or `short`"
+          enum: [long, short]
+        leverage:
+          type: integer
+          format: int64
+          description: Leverage multiplier (default cap is 20x unless account has unlimited-leverage ACL permission)
+          example: 5
+        quoteInvestment:
+          type: string
+          description: Margin investment amount in quote currency (must be `> 0` and within `[minInvestment, maxInvestment]`)
+          example: "500"
+        extraMargin:
+          type: string
+          description: Optional extra margin amount in quote currency (non-negative decimal string)
+        priceScaleType:
+          type: string
+          description: "Safety-order price scaling mode: `percentage`, `fixed_num`, or `custom`"
+          enum: [percentage, fixed_num, custom]
+        priceScaleParam:
+          oneOf:
+            - type: string
+            - $ref: '#/components/schemas/FuturesMartingaleCustomPriceScale'
+          description: |
+            Price scale parameter.
+            - `percentage`: decimal string in `[0.001, 0.15]`.
+            - `fixed_num`: decimal string in `(0, 10000]` and `>=` minimum price tick.
+            - `custom`: object `{ "data": [{ "priceScale": "0", "shares": "1" }, ...] }` with `safetyOrders + 1` entries.
+        volumeScale:
+          type: string
+          description: |
+            Safety-order volume multiplier. Required for `percentage` and `fixed_num`
+            (`"1"`, `"1.1"`, `"1.2"`, ..., `"2"`). Ignored and fixed to `"1"` when `priceScaleType=custom`.
+          example: "1.5"
+        safetyOrders:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 500
+          description: Maximum number of safety orders (1–500, further capped by `volumeScale`)
+          example: 3
+        takeProfitRatio:
+          type: string
+          description: "Per-round take-profit ratio (`long`: `[0.002, 9.99]`, `short`: `[0.002, 0.999]`)"
+          example: "0.02"
+        loopCount:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 1000
+          description: Number of strategy cycles (`0` = unlimited, or `1`–`1000`)
+          default: 0
+        condition:
+          type: string
+          description: Conditional trigger price (positive decimal). Bot waits for this price before opening.
+        conditionDirection:
+          type: integer
+          format: int64
+          enum: [1, -1]
+          description: "Conditional trigger direction (required when `condition` is set): `1` (`>= condition`), `-1` (`<= condition`)"
+        lossStopType:
+          type: string
+          enum: [profit_ratio]
+          description: "Stop-loss type (only `profit_ratio` is supported; leave empty to default to `profit_ratio`)"
+        lossStop:
+          type: string
+          description: "Stop-loss threshold (e.g. `\"-0.1\"` for -10%, `\"0\"` to disable)"
+        lossStopDelay:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 86400
+          description: Stop-loss confirmation delay in seconds (`0`–`86400`)
+        profitStopType:
+          type: string
+          enum: [profit_ratio]
+          description: "Take-profit stop type (only `profit_ratio` is supported; leave empty to default to `profit_ratio`)"
+        profitStop:
+          type: string
+          description: "Take-profit stop threshold (non-negative decimal, e.g. `\"0.2\"` for +20%, `\"0\"` to disable)"
+        profitStopDelay:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 86400
+          description: Take-profit stop confirmation delay in seconds (`0`–`86400`)
+        unrealizedLossStop:
+          type: string
+          description: "Unrealized loss stop threshold (supports negative decimal values; `\"0\"` to disable)"
+        stopScalingPrice:
+          type: string
+          description: "Upper price limit to stop placing safety orders (non-negative decimal; `\"0\"` to disable)"
+        stopScalingPriceBottom:
+          type: string
+          description: "Lower price limit to stop placing safety orders (non-negative decimal; `\"0\"` to disable; must be `<= stopScalingPrice` when both are positive)"
+        takeProfitTrailingPercentage:
+          type: string
+          description: "Trailing take-profit callback ratio in `[0, 1)` (e.g. `\"0.01\"` = 1%, `\"0\"` to disable)"
+        priceScaleTrailingPercentage:
+          type: string
+          description: "Trailing safety-order callback ratio in `[0, 1)` (e.g. `\"0.01\"` = 1%, `\"0\"` to disable)"
+
+    CreateFuturesMartingaleResponse:
+      type: object
+      description: Futures martingale order creation response
+      properties:
+        buOrderId:
+          type: string
+          description: Newly created bot order ID
+        status:
+          type: string
+          enum: [prepare]
+          description: Initial order status (always `prepare`)
+
+    CancelFuturesMartingaleRequest:
+      type: object
+      required: [buOrderId]
+      properties:
+        buOrderId:
+          type: string
+          minLength: 36
+          maxLength: 36
+          description: Bot order ID (36-character UUID)
+        closeSellModel:
+          type: string
+          enum: [TO_QUOTE, TO_USDT]
+          default: TO_QUOTE
+          description: |
+            Close settlement mode:
+            `TO_QUOTE` - Close position and settle in quote currency (default),
+            `TO_USDT` - Close position and convert quote currency to USDT
+        closeNote:
+          type: string
+          maxLength: 200
+          description: Optional close note (max 200 characters)
+
+    FuturesMartingaleMarginCheckRequest:
+      type: object
+      required: [buOrderId, amount]
+      description: Shared by `addMarginCheck` and `reduceMarginCheck`; direction is fixed server-side by the endpoint.
+      properties:
+        buOrderId:
+          type: string
+          minLength: 36
+          maxLength: 36
+          description: Bot order ID (36-character UUID)
+        amount:
+          type: string
+          maxLength: 64
+          description: Margin amount to add or reduce (decimal string)
+          example: "10"
+
+    FuturesMartingaleMarginCheckResponse:
+      type: object
+      description: Add/reduce margin dry-run check result
+      properties:
+        checkResult:
+          type: boolean
+          description: Whether the margin transfer passes validation
+        reason:
+          type: string
+          description: "Failure reason when `checkResult` is `false` (e.g. `AMOUNT_TOO_SMALL`, `EXCEEDS_MAX_AMOUNT`)"
+        estimateLiquidationPriceUpBefore:
+          type: string
+          description: Estimated upward liquidation price before the change (omitted when position is 0)
+        estimateLiquidationPriceDownBefore:
+          type: string
+          description: Estimated downward liquidation price before the change (omitted when position is 0)
+        estimateLiquidationPriceUpAfter:
+          type: string
+          description: Estimated upward liquidation price after the change (omitted when position is 0)
+        estimateLiquidationPriceDownAfter:
+          type: string
+          description: Estimated downward liquidation price after the change (omitted when position is 0)
+        maxAmount:
+          type: string
+          description: "Maximum reducible margin amount (returned by `reduceMarginCheck` only)"
+
+    FuturesMartingaleMarginTransferRequest:
+      type: object
+      required: [buOrderId, amount]
+      description: Shared by `addMargin` and `reduceMargin`; direction is fixed server-side by the endpoint.
+      properties:
+        buOrderId:
+          type: string
+          minLength: 36
+          maxLength: 36
+          description: Bot order ID (36-character UUID)
+        coin:
+          type: string
+          maxLength: 32
+          description: Optional margin currency (defaults to the order's `quote`; if provided, must match the order's `quote`)
+          example: USDT
+        amount:
+          type: string
+          maxLength: 64
+          description: Margin amount to add or reduce (positive decimal string)
+          example: "10"
+
+    FuturesMartingaleMarginTransferResponse:
+      type: object
+      description: Add/reduce margin execution result (processed asynchronously)
+      properties:
+        transferId:
+          type: string
+          description: Margin transfer record ID
 
     # =========================================================================
     # Spot Grid schemas
