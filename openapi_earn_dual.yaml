@@ -76,10 +76,13 @@ info:
     - `POST /api/v1/earn/dual/invests` — Batch query investment orders
     - `GET /api/v1/earn/dual/records` — Get investment history
 
+    - `GET /api/v1/earn/dual/redeem` — Get an early redemption quote
+
     **Endpoints requiring `Earn` permission:**
     - `POST /api/v1/earn/dual/invest` — Create investment order
     - `DELETE /api/v1/earn/dual/invest` — Revoke investment order
     - `POST /api/v1/earn/dual/collect` — Collect settled earnings
+    - `POST /api/v1/earn/dual/redeem` — Submit an early redemption request (requires trade permission)
   version: 1.0.0
   contact:
     name: Pionex API Support
@@ -798,6 +801,82 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
 
+  /api/v1/earn/dual/redeem:
+    get:
+      tags: [Dual]
+      summary: Get an early redemption quote
+      description: |
+        Returns estimated proceeds for an eligible Dual Investment order. Use the returned `redeemBaseProfit` unchanged when submitting the request. Requires read permission. Weight: 1.
+
+        Ineligible orders or unavailable quotes may return HTTP 200 with `result: false` and code `DUAL_ORDER_CANNOT_REDEEM`.
+      operationId: dualGetRedeem
+      security:
+        - apiKey: []
+      parameters:
+        - $ref: '#/components/parameters/Timestamp'
+        - name: base
+          in: query
+          required: true
+          description: Base currency
+          schema:
+            type: string
+        - name: clientDualId
+          in: query
+          required: true
+          description: Client-assigned ID of the existing order
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Redemption result or business error
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/BaseResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/DualGetRedeemData'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Dual]
+      summary: Submit an early redemption request
+      description: |
+        Submits early redemption for an existing Dual Investment order. Requires trade permission. Weight: 1. A successful response acknowledges the request. Query `POST /api/v1/earn/dual/invests` or `GET /api/v1/earn/dual/records` for the redemption state.
+
+        Ineligible orders or unavailable quotes may return HTTP 200 with `result: false` and code `DUAL_ORDER_CANNOT_REDEEM`.
+      operationId: dualRedeem
+      security:
+        - apiKey: []
+      parameters:
+        - $ref: '#/components/parameters/Timestamp'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DualRedeemRequest'
+      responses:
+        '200':
+          description: Redemption result or business error
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/BaseResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/DualRedeemData'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
   /api/v1/earn/dual/collect:
     post:
       tags: [Dual]
@@ -1241,6 +1320,18 @@ components:
     DualRecord:
       type: object
       properties:
+        redeemState:
+          type: string
+          description: Early redemption state. May be empty, REDEEMING, or REDEEMED.
+        redeemBaseProfit:
+          type: string
+          description: Early redemption base profit rate. May be empty.
+        redeemBaseAmount:
+          type: string
+          description: Early redemption amount in base currency. May be empty.
+        redeemCurrencyAmount:
+          type: string
+          description: Early redemption amount in investment currency. May be empty.
         clientDualId:
           type: string
           description: Client-assigned dual investment order ID
@@ -1332,6 +1423,49 @@ components:
           example: 1775160000000
 
     # ─── Dual Collect ────────────────────────────────────────
+    DualGetRedeemData:
+      type: object
+      properties:
+        dualType:
+          type: string
+          description: Dual investment type (DUAL_BASE or DUAL_CURRENCY)
+        redeemBaseProfit:
+          type: string
+          description: Quoted base profit rate. Pass this value unchanged when submitting early redemption.
+        baseAmount:
+          type: string
+          description: Original base currency amount
+        redeemBaseAmount:
+          type: string
+          description: Estimated redemption proceeds in base currency
+        currencyAmount:
+          type: string
+          description: Original investment currency amount
+        redeemCurrencyAmount:
+          type: string
+          description: Estimated redemption proceeds in investment currency
+
+    DualRedeemRequest:
+      type: object
+      required: [base, clientDualId, redeemBaseProfit]
+      properties:
+        base:
+          type: string
+          description: Base currency
+        clientDualId:
+          type: string
+          description: Client-assigned ID of the existing order
+        redeemBaseProfit:
+          type: string
+          description: Value returned by the quote endpoint. Use a non-negative plain decimal string of at most 64 characters.
+
+    DualRedeemData:
+      type: object
+      properties:
+        clientDualId:
+          type: string
+          description: Client-assigned ID of the existing order
+
     DualCollectRequest:
       type: object
       required: [base, clientDualId, productId]
